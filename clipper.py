@@ -4,9 +4,9 @@ Workflow:
 1. Check YouTube RSS feeds for IShowSpeed, Techno Gamerz, Total Gaming, and CarryisLive.
 2. Immediately skip Shorts (/shorts/ in URL or #short in title) and store them under
    skipped_shorts in processed.json so they are never checked again.
-3. Keep only the top 3 newest non-Short videos per channel that are not in processed.json.
+3. Keep only the top 10 newest non-Short videos per channel that are not in processed.json.
 4. Inspect YouTube's watch-page heatmap ("Most replayed") via yt-dlp ('web' player client)
-   with cookies.txt; require long-form duration >= 120s and heatmap peak >= 0.65
+   with cookies.txt; require long-form duration >= 120s and heatmap peak >= 0.55
    (skip without recording in processed otherwise) to pick the peak 24-second window.
 5. Download only that 24-second section with yt-dlp --download-sections.
 6. Edit using the bundled /stream-clips pipeline (auto framing, Whisper captions,
@@ -49,9 +49,9 @@ CHANNELS: dict[str, str] = {
 }
 
 CLIP_DURATION_SEC = 24.0
-MAX_VIDEOS_PER_CHANNEL = 3
+MAX_VIDEOS_PER_CHANNEL = 10
 MIN_SOURCE_DURATION_SEC = 120.0
-MIN_HEATMAP_PEAK = 0.65
+MIN_HEATMAP_PEAK = 0.55
 MIN_DURATION_SEC = 20.0
 MAX_DURATION_SEC = 30.0
 MIN_FILE_SIZE_BYTES = 500 * 1024  # 500 KB
@@ -96,7 +96,7 @@ def _is_short_entry(link: str, title: str) -> bool:
 
 
 def fetch_unprocessed_videos(state: dict[str, list[str]]) -> list[dict[str, Any]]:
-    """Fetch RSS feeds, record Shorts under skipped_shorts, and return up to top 3 newest
+    """Fetch RSS feeds, record Shorts under skipped_shorts, and return up to top 10 newest
     unprocessed non-Short videos per channel sorted newest-first."""
     processed_set = set(state["processed"])
     skipped_set = set(state["skipped_shorts"])
@@ -576,7 +576,10 @@ def main() -> int:
 
         return 0
 
-    print("\nNo candidate videos had a 'Most replayed' heatmap peak >= 0.65. Nothing uploaded.")
+    print(
+        f"\nNo candidate videos had a 'Most replayed' heatmap peak >= "
+        f"{MIN_HEATMAP_PEAK:.2f}. Nothing uploaded."
+    )
     return 0
 
 
