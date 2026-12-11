@@ -9,6 +9,7 @@ cookies.txt
 _work_*/
 
 # Python / macOS artifacts
+.venv/
 __pycache__/
 *.pyc
 .DS_Store

@@ -10,45 +10,25 @@ permissions:
 
 jobs:
   clip-and-upload:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Set up Node.js (for yt-dlp JS challenges)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install system dependencies (ffmpeg & emoji font)
+      - name: Prepend Homebrew and local paths for LaunchAgent
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-color-emoji
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
 
-      - name: Install Python dependencies
+      - name: Set up persistent Python .venv and dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -U --pre "yt-dlp[default]"
-          pip install -U bgutil-ytdlp-pot-provider
-
-      - name: Start bgutil PO-token provider server
-        run: |
-          docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
-          for i in $(seq 1 20); do
-            if curl -s -o /dev/null http://127.0.0.1:4416; then
-              echo "bgutil PO-token provider ready on http://127.0.0.1:4416"
-              break
-            fi
-            sleep 1
-          done
+          if [ ! -d ".venv" ]; then
+            python3 -m venv .venv
+          fi
+          .venv/bin/pip install -U pip -r requirements.txt
+          .venv/bin/pip install -U --pre "yt-dlp[default]"
+          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Write YouTube secrets to local files
         env:
@@ -56,14 +36,14 @@ jobs:
           YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
-          python3 - <<'EOF'
+          .venv/bin/python - <<'EOF'
           import base64
           import binascii
           import os
           from pathlib import Path
 
           def write_secret(env_name: str, filename: str, is_json: bool = False) -> None:
-              raw = (os.environ.get(env_name) or "").strip()
+              raw = (os.environ.get(env_name) or "").replace("\r", "").strip()
               if not raw:
                   raise SystemExit(f"Missing required GitHub Secret: {env_name}")
 
@@ -71,7 +51,7 @@ jobs:
               looks_raw = raw.startswith("{") if is_json else ("\n" in raw or "\t" in raw or raw.startswith("#"))
               if not looks_raw:
                   try:
-                      decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+                      decoded = base64.b64decode(raw, validate=True).decode("utf-8").replace("\r", "")
                       if (is_json and decoded.lstrip().startswith("{")) or (not is_json and ("\n" in decoded or "\t" in decoded or decoded.lstrip().startswith("#"))):
                           content = decoded
                   except (binascii.Error, UnicodeDecodeError):
@@ -87,7 +67,7 @@ jobs:
       - name: Run clipper.py
         env:
           PYTHONUTF8: "1"
-        run: python3 clipper.py
+        run: .venv/bin/python clipper.py
 
       - name: Commit and push updated processed.json
         run: |
@@ -103,8 +83,6 @@ jobs:
             fi
           fi
 
-      - name: Cleanup temporary secrets and PO-token container
+      - name: Remove temporary secret files
         if: always()
-        run: |
-          rm -f client_secrets.json token.json cookies.txt
-          docker rm -f bgutil-provider || true
+        run: rm -f client_secrets.json token.json cookies.txt
