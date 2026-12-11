@@ -5,11 +5,15 @@ Workflow:
 2. Immediately skip Shorts (/shorts/ in URL or #short in title) and store them under
    skipped_shorts in processed.json so they are never checked again.
 3. Keep only the top 10 newest non-Short videos per channel that are not in processed.json.
-4. Inspect YouTube's watch-page heatmap ("Most replayed") via yt-dlp --dump-json
-   with cookies.txt (falling back to direct watch-page HTML ytInitialData heatMarkers);
-   require long-form duration >= 120s and heatmap peak >= 0.55
-   (skip without recording in processed otherwise) to pick the peak 24-second window.
-5. Download only that 24-second section with yt-dlp --download-sections.
+4. 2-Layer Viral Moment Detector:
+   - Layer 1 (Heatmap First): Run fetch_watch_page_heatmap(video_id) / HTML watch-page check
+     first; if duration >= 120s and a "Most replayed" heatmap peak >= 0.55 exists, use
+     that exact 24-second window.
+   - Layer 2 (Viral Transcript/Hype Fallback): If a long-form video (duration >= 120s) has
+     no heatmap yet, download auto-captions and score sliding 24-second windows for speech
+     density, [Laughter]/[Applause] tags, and English/Hinglish hype keywords.
+5. Download only that 24-second section with yt-dlp --download-sections (with android,tv,web
+   player_client fallback if cookies block web formats on datacenter IPs).
 6. Edit using the bundled /stream-clips pipeline (auto framing, Whisper captions,
    title card, -14 LUFS loudness mastering, and subtle background music).
 7. Verify the output MP4 exists, has duration 20-30s, and file size > 500KB.
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import calendar
 import gzip
+import html as html_lib
 import json
 import re
 import shutil
@@ -192,10 +197,10 @@ def _load_youtube_cookie_header() -> str:
     return "; ".join(pairs)
 
 
-def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
-    """Locate and JSON-decode ytInitialData from YouTube watch-page HTML."""
+def _extract_json_var(html: str, pattern: str) -> dict[str, Any] | None:
+    """Locate and JSON-decode an embedded JS object variable from YouTube watch-page HTML."""
     decoder = json.JSONDecoder()
-    for match in re.finditer(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*', html):
+    for match in re.finditer(pattern, html):
         brace_idx = html.find("{", match.end())
         if brace_idx == -1:
             continue
@@ -206,6 +211,11 @@ def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             continue
     return None
+
+
+def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
+    """Locate and JSON-decode ytInitialData from YouTube watch-page HTML."""
+    return _extract_json_var(html, r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*')
 
 
 def _parse_heat_markers_from_data(data: Any) -> list[dict[str, float]]:
@@ -272,8 +282,8 @@ def _parse_heat_markers_from_data(data: Any) -> list[dict[str, float]]:
     return heatmap
 
 
-def fetch_watch_page_heatmap(video_id: str) -> list[dict[str, float]]:
-    """Directly fetch the YouTube watch page HTML and parse ytInitialData heatMarkers."""
+def fetch_watch_page_info(video_id: str) -> dict[str, Any]:
+    """Fetch watch-page HTML directly to extract duration, upcoming status, and heatMarkers."""
     url = f"https://www.youtube.com/watch?v={video_id}&hl=en"
     headers = {
         "User-Agent": (
@@ -296,66 +306,117 @@ def fetch_watch_page_heatmap(video_id: str) -> list[dict[str, float]]:
             raw_bytes = gzip.decompress(raw_bytes)
     html = raw_bytes.decode("utf-8", errors="ignore")
 
+    duration: float | None = None
+    is_upcoming = False
+    player_resp = _extract_json_var(
+        html, r'(?:var\s+ytInitialPlayerResponse|window\["ytInitialPlayerResponse"\])\s*=\s*'
+    )
+    if player_resp:
+        video_details = player_resp.get("videoDetails") or {}
+        if video_details.get("lengthSeconds") is not None:
+            try:
+                duration = float(video_details["lengthSeconds"])
+            except (TypeError, ValueError):
+                pass
+        if video_details.get("isUpcoming"):
+            is_upcoming = True
+        playability = player_resp.get("playabilityStatus") or {}
+        if playability.get("status") == "LIVE_STREAM_OFFLINE":
+            is_upcoming = True
+        if duration is None:
+            micro = (player_resp.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+            if micro.get("lengthSeconds") is not None:
+                try:
+                    duration = float(micro["lengthSeconds"])
+                except (TypeError, ValueError):
+                    pass
+
+    if duration is None:
+        len_match = re.search(r'"lengthSeconds"\s*:\s*"(\d+)"', html)
+        if len_match:
+            duration = float(len_match.group(1))
+
+    heatmap: list[dict[str, float]] = []
     initial_data = _extract_yt_initial_data(html)
     if initial_data is not None:
-        markers = _parse_heat_markers_from_data(initial_data)
-        if markers:
-            return markers
+        heatmap = _parse_heat_markers_from_data(initial_data)
 
-    # Fallback: parse heatMarkers array directly if ytInitialData wrapper changed
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r'"heatMarkers"\s*:\s*\[', html):
-        arr_idx = html.find("[", match.start())
-        if arr_idx == -1:
-            continue
-        try:
-            arr, _ = decoder.raw_decode(html, arr_idx)
-            markers = _parse_heat_markers_from_data({"heatMarkers": arr})
-            if markers:
-                return markers
-        except json.JSONDecodeError:
-            continue
-    return []
+    if not heatmap:
+        # Fallback: parse heatMarkers array directly if ytInitialData wrapper changed
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r'"heatMarkers"\s*:\s*\[', html):
+            arr_idx = html.find("[", match.start())
+            if arr_idx == -1:
+                continue
+            try:
+                arr, _ = decoder.raw_decode(html, arr_idx)
+                markers = _parse_heat_markers_from_data({"heatMarkers": arr})
+                if markers:
+                    heatmap = markers
+                    break
+            except json.JSONDecodeError:
+                continue
+
+    return {"duration": duration, "is_upcoming": is_upcoming, "heatmap": heatmap}
+
+
+def fetch_watch_page_heatmap(video_id: str) -> list[dict[str, float]]:
+    """Directly fetch the YouTube watch page HTML and parse ytInitialData heatMarkers."""
+    return fetch_watch_page_info(video_id)["heatmap"]
 
 
 def fetch_video_metadata(video_url: str, video_id: str | None = None) -> dict[str, Any]:
-    """Run yt-dlp --dump-json with cookies.txt, falling back to HTML heatMarkers if empty."""
-    if not COOKIES_FILE.is_file():
-        raise FileNotFoundError(f"Missing {COOKIES_FILE.name} in {BASE_DIR}")
-
-    cmd = [
+    """Run yt-dlp --dump-json with --ignore-no-formats-error and client fallback."""
+    base_args = [
         "yt-dlp",
         "--force-ipv4",
         "--socket-timeout",
         "20",
-        "--cookies",
-        str(COOKIES_FILE),
+        "--ignore-no-formats-error",
         "--dump-json",
         "--no-playlist",
         "--no-warnings",
-        video_url,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"yt-dlp --dump-json failed (exit {result.returncode}):\n{result.stderr.strip()}"
+    attempts: list[list[str]] = []
+    if COOKIES_FILE.is_file():
+        attempts.append([*base_args, "--cookies", str(COOKIES_FILE), video_url])
+        attempts.append(
+            [
+                *base_args,
+                "--cookies",
+                str(COOKIES_FILE),
+                "--extractor-args",
+                "youtube:player_client=android,tv,web",
+                video_url,
+            ]
         )
-    metadata = json.loads(result.stdout)
+    attempts.append(
+        [*base_args, "--extractor-args", "youtube:player_client=android,tv,web", video_url]
+    )
 
-    duration = float(metadata.get("duration") or 0.0)
-    resolved_id = video_id or str(metadata.get("id") or "")
-    if duration >= MIN_SOURCE_DURATION_SEC and not metadata.get("heatmap") and resolved_id:
-        try:
-            html_heatmap = fetch_watch_page_heatmap(resolved_id)
-            if html_heatmap:
-                print(
-                    f"  Extracted {len(html_heatmap)} heatmap markers via watch-page HTML fallback."
-                )
-                metadata["heatmap"] = html_heatmap
-        except Exception as exc:
-            print(f"  Note: watch-page HTML heatmap fallback failed ({exc}).")
+    last_err = ""
+    for cmd in attempts:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            # yt-dlp may output one JSON object per line
+            first_line = result.stdout.strip().splitlines()[0]
+            metadata = json.loads(first_line)
+            duration = float(metadata.get("duration") or 0.0)
+            resolved_id = video_id or str(metadata.get("id") or "")
+            if duration >= MIN_SOURCE_DURATION_SEC and not metadata.get("heatmap") and resolved_id:
+                try:
+                    html_heatmap = fetch_watch_page_heatmap(resolved_id)
+                    if html_heatmap:
+                        print(
+                            f"  Extracted {len(html_heatmap)} heatmap markers via watch-page HTML."
+                        )
+                        metadata["heatmap"] = html_heatmap
+                except Exception as exc:
+                    print(f"  Note: watch-page HTML heatmap check failed ({exc}).")
+            return metadata
+        last_err = result.stderr.strip()
 
-    return metadata
+    raise RuntimeError(f"yt-dlp --dump-json failed:\n{last_err}")
 
 
 def find_peak_window(metadata: dict[str, Any]) -> tuple[float, float, float] | None:
@@ -424,19 +485,234 @@ def find_peak_window(metadata: dict[str, Any]) -> tuple[float, float, float] | N
     return round(best_start, 2), round(end_time, 2), round(peak_value, 3)
 
 
-def download_section(video_url: str, start_sec: float, end_sec: float, raw_output: Path) -> None:
-    """Download only the target section using yt-dlp --download-sections."""
-    if raw_output.exists():
-        raw_output.unlink()
+HYPE_PHRASES = (
+    "no way",
+    "oh my god",
+    "what the",
+    "let's go",
+    "lets go",
+    "are you serious",
+    "kya baat",
+)
+HYPE_WORDS = {
+    "what",
+    "bro",
+    "chat",
+    "insane",
+    "crazy",
+    "omg",
+    "wtf",
+    "clutch",
+    "bhai",
+    "kya",
+    "arre",
+    "arey",
+    "pagal",
+    "abe",
+    "abey",
+    "gaya",
+    "maza",
+    "op",
+}
+REACTION_TAGS = ("[laughter]", "[applause]", "[cheering]", "[screaming]")
 
+
+def _parse_timestamp_sec(ts: str) -> float:
+    parts = ts.replace(",", ".").split(":")
+    if len(parts) == 3:
+        return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return float(parts[0]) * 60 + float(parts[1])
+    return float(parts[0])
+
+
+def _parse_subtitle_cues(sub_path: Path) -> list[dict[str, Any]]:
+    """Parse json3, vtt, or srt subtitle files into [{start, end, text}] cues."""
+    raw = sub_path.read_text(encoding="utf-8", errors="ignore")
+    cues: list[dict[str, Any]] = []
+
+    if sub_path.suffix == ".json3":
+        data = json.loads(raw)
+        for ev in data.get("events", []):
+            segs = ev.get("segs") or []
+            text = "".join(str(s.get("utf8", "")) for s in segs).replace("\n", " ").strip()
+            if not text or ev.get("tStartMs") is None:
+                continue
+            start = float(ev["tStartMs"]) / 1000.0
+            dur = float(ev.get("dDurationMs") or 2000.0) / 1000.0
+            cues.append({"start": start, "end": start + max(0.2, dur), "text": text})
+        return cues
+
+    # VTT / SRT parser
+    ts_re = re.compile(
+        r"(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})\s*-->\s*(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})"
+    )
+    lines = raw.splitlines()
+    i = 0
+    while i < len(lines):
+        m = ts_re.search(lines[i])
+        if m:
+            start = _parse_timestamp_sec(m.group(1))
+            end = _parse_timestamp_sec(m.group(2))
+            i += 1
+            text_lines = []
+            while i < len(lines) and lines[i].strip():
+                cleaned = re.sub(r"<[^>]+>", "", lines[i]).strip()
+                if cleaned:
+                    text_lines.append(html_lib.unescape(cleaned))
+                i += 1
+            text = " ".join(text_lines).strip()
+            if text:
+                cues.append({"start": start, "end": max(start + 0.2, end), "text": text})
+        i += 1
+    return cues
+
+
+def _score_cue_text(text: str) -> tuple[float, int]:
+    """Return (hype_bonus_score, word_count) for a single transcript cue."""
+    lower = text.lower()
+    words = re.findall(r"[a-zA-Z0-9']+", lower)
+    word_count = len(words)
+
+    score = 0.0
+    for tag in REACTION_TAGS:
+        if tag in lower:
+            score += 6.0
+    for phrase in HYPE_PHRASES:
+        if phrase in lower:
+            score += 5.0 * lower.count(phrase)
+    for word in words:
+        if word in HYPE_WORDS:
+            score += 3.5
+    score += min(3.0, float(text.count("!")))
+    return score, word_count
+
+
+def find_transcript_hype_window(
+    video_url: str, video_id: str, duration: float
+) -> tuple[float, float, float] | None:
+    """Download auto-captions and score sliding 24s windows for viral/hype moments."""
+    subs_dir = BASE_DIR / f"_subs_{video_id}"
+    if subs_dir.exists():
+        shutil.rmtree(subs_dir)
+    subs_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        base_cmd = [
+            "yt-dlp",
+            "--force-ipv4",
+            "--socket-timeout",
+            "20",
+            "--ignore-no-formats-error",
+            "--skip-download",
+            "--write-auto-subs",
+            "--write-subs",
+            "--sub-langs",
+            "en,hi",
+            "--sub-format",
+            "json3/vtt/srt",
+            "--no-playlist",
+            "--no-warnings",
+            "-o",
+            str(subs_dir / "%(id)s.%(ext)s"),
+        ]
+        attempts: list[list[str]] = []
+        if COOKIES_FILE.is_file():
+            attempts.append([*base_cmd, "--cookies", str(COOKIES_FILE), video_url])
+            attempts.append(
+                [
+                    *base_cmd,
+                    "--cookies",
+                    str(COOKIES_FILE),
+                    "--extractor-args",
+                    "youtube:player_client=android,tv,web",
+                    video_url,
+                ]
+            )
+        attempts.append(
+            [*base_cmd, "--extractor-args", "youtube:player_client=android,tv,web", video_url]
+        )
+
+        sub_files: list[Path] = []
+        for cmd in attempts:
+            subprocess.run(cmd, capture_output=True, text=True, check=False)
+            sub_files = sorted(
+                p for p in subs_dir.iterdir() if p.suffix in (".json3", ".vtt", ".srt")
+            )
+            if sub_files:
+                break
+
+        if not sub_files:
+            print("  Skipping: no auto-captions available for transcript fallback.")
+            return None
+
+        cues = _parse_subtitle_cues(sub_files[0])
+        if not cues:
+            print("  Skipping: downloaded captions contained no usable cues.")
+            return None
+
+        # Precompute per-cue hype score & word count, sorted by start time
+        scored_cues = []
+        for cue in cues:
+            hype_pts, wc = _score_cue_text(cue["text"])
+            scored_cues.append((cue["start"], cue["end"], hype_pts, wc))
+        scored_cues.sort(key=lambda item: item[0])
+
+        max_end = max(duration, max(c[1] for c in scored_cues))
+        max_start = max(0.0, max_end - CLIP_DURATION_SEC)
+        best_start = 0.0
+        best_score = 0.0
+        best_words = 0
+        cue_cursor = 0
+        n_cues = len(scored_cues)
+
+        for sec in range(int(max_start) + 1):
+            w_start = float(sec)
+            w_end = w_start + CLIP_DURATION_SEC
+            while cue_cursor < n_cues and scored_cues[cue_cursor][1] <= w_start:
+                cue_cursor += 1
+
+            hype_total = 0.0
+            word_total = 0
+            idx = cue_cursor
+            while idx < n_cues:
+                c_start, c_end, hype_pts, wc = scored_cues[idx]
+                if c_start >= w_end:
+                    break
+                if c_end > w_start:
+                    hype_total += hype_pts
+                    word_total += wc
+                idx += 1
+
+            if word_total < 6:
+                continue
+            density_score = word_total * 0.4 + (4.0 if word_total >= 55 else 0.0)
+            total_score = hype_total + density_score
+            if total_score > best_score:
+                best_score = total_score
+                best_start = w_start
+                best_words = word_total
+
+        if best_score <= 0 or best_words < 6:
+            print("  Skipping: no strong viral speech/hype window found in captions.")
+            return None
+
+        end_time = min(max_end, best_start + CLIP_DURATION_SEC)
+        best_start = max(0.0, end_time - CLIP_DURATION_SEC)
+        return round(best_start, 2), round(end_time, 2), round(best_score, 2)
+    finally:
+        if subs_dir.exists():
+            shutil.rmtree(subs_dir, ignore_errors=True)
+
+
+def download_section(video_url: str, start_sec: float, end_sec: float, raw_output: Path) -> None:
+    """Download only the target section, with player_client=android,tv,web fallback."""
     section_spec = f"*{start_sec:.2f}-{end_sec:.2f}"
-    cmd = [
+    base_cmd = [
         "yt-dlp",
         "--force-ipv4",
         "--socket-timeout",
         "20",
-        "--cookies",
-        str(COOKIES_FILE),
         "--no-playlist",
         "--download-sections",
         section_spec,
@@ -447,12 +723,42 @@ def download_section(video_url: str, start_sec: float, end_sec: float, raw_outpu
         "mp4",
         "-o",
         str(raw_output),
-        video_url,
     ]
-    print(f"Downloading section {section_spec}...")
-    result = subprocess.run(cmd, check=False)
-    if result.returncode != 0 or not raw_output.is_file():
-        raise RuntimeError(f"yt-dlp failed to download section {section_spec}.")
+
+    attempts: list[tuple[str, list[str]]] = []
+    if COOKIES_FILE.is_file():
+        attempts.append(("cookies + default client", [*base_cmd, "--cookies", str(COOKIES_FILE), video_url]))
+        attempts.append(
+            (
+                "cookies + android,tv,web",
+                [
+                    *base_cmd,
+                    "--cookies",
+                    str(COOKIES_FILE),
+                    "--extractor-args",
+                    "youtube:player_client=android,tv,web",
+                    video_url,
+                ],
+            )
+        )
+    attempts.append(
+        (
+            "android,tv,web (no cookies)",
+            [*base_cmd, "--extractor-args", "youtube:player_client=android,tv,web", video_url],
+        )
+    )
+
+    last_err = ""
+    for label, cmd in attempts:
+        if raw_output.exists():
+            raw_output.unlink()
+        print(f"Downloading section {section_spec} ({label})...")
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if result.returncode == 0 and raw_output.is_file():
+            return
+        last_err = (result.stderr or result.stdout or "").strip()
+
+    raise RuntimeError(f"yt-dlp failed to download section {section_spec}:\n{last_err}")
 
 
 def edit_with_streamclips(raw_input: Path, final_output: Path, creator: str) -> None:
@@ -709,21 +1015,68 @@ def main() -> int:
         print(f"  ID:      {video_id}")
         print(f"  URL:     {target['url']}")
 
+        # Layer 1: Check watch-page HTML first (independent of yt-dlp --dump-json)
+        watch_info: dict[str, Any] = {"duration": None, "is_upcoming": False, "heatmap": []}
         try:
-            metadata = fetch_video_metadata(target["url"], video_id=video_id)
+            watch_info = fetch_watch_page_info(video_id)
         except Exception as exc:
-            print(f"  Skipping: could not fetch metadata ({exc}).")
+            print(f"  Note: direct watch-page check failed ({exc}); trying yt-dlp metadata...")
+
+        if watch_info["is_upcoming"]:
+            print("  Skipping: upcoming livestream/premiere.")
             continue
 
-        window = find_peak_window(metadata)
-        if window is None:
+        duration = watch_info["duration"]
+        if duration is not None and duration < MIN_SOURCE_DURATION_SEC:
+            print(
+                f"  Skipping: video duration ({duration:.1f}s) is under "
+                f"{MIN_SOURCE_DURATION_SEC:.0f}s (long-form required)."
+            )
             continue
 
-        start_sec, end_sec, peak_value = window
-        print(
-            f"  Qualified! Heatmap peak: {peak_value:.3f} (>= {MIN_HEATMAP_PEAK:.2f}) | "
-            f"Clip window: {start_sec:.2f}s -> {end_sec:.2f}s\n"
-        )
+        heatmap = watch_info["heatmap"]
+        window: tuple[float, float, float] | None = None
+        window_source = ""
+
+        if heatmap and duration is not None:
+            window = find_peak_window({"duration": duration, "heatmap": heatmap})
+            if window is None:
+                continue
+            window_source = f"heatmap peak {window[2]:.3f} >= {MIN_HEATMAP_PEAK:.2f}"
+        else:
+            # Fetch metadata with --ignore-no-formats-error if duration/heatmap missing
+            try:
+                metadata = fetch_video_metadata(target["url"], video_id=video_id)
+            except Exception as exc:
+                if duration is None:
+                    print(f"  Skipping: could not fetch metadata ({exc}).")
+                    continue
+                metadata = {"duration": duration, "heatmap": heatmap}
+
+            duration = float(metadata.get("duration") or duration or 0.0)
+            if duration < MIN_SOURCE_DURATION_SEC:
+                print(
+                    f"  Skipping: video duration ({duration:.1f}s) is under "
+                    f"{MIN_SOURCE_DURATION_SEC:.0f}s (long-form required)."
+                )
+                continue
+
+            heatmap = metadata.get("heatmap") or heatmap
+            if heatmap:
+                window = find_peak_window({"duration": duration, "heatmap": heatmap})
+                if window is None:
+                    continue
+                window_source = f"heatmap peak {window[2]:.3f} >= {MIN_HEATMAP_PEAK:.2f}"
+            else:
+                # Layer 2: Viral Transcript / Hype Fallback
+                print("  No heatmap yet; running Layer 2 viral transcript/hype detector...")
+                window = find_transcript_hype_window(target["url"], video_id, duration)
+                if window is None:
+                    continue
+                window_source = f"transcript hype score {window[2]:.2f}"
+
+        start_sec, end_sec, _ = window
+        print(f"  Qualified ({window_source}) | Clip window: {start_sec:.2f}s -> {end_sec:.2f}s\n")
 
         raw_clip = BASE_DIR / f"raw_{video_id}.mp4"
         final_short = BASE_DIR / f"short_{video_id}.mp4"
