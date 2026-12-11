@@ -37,6 +37,18 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -U --pre "yt-dlp[default]"
+          pip install -U bgutil-ytdlp-pot-provider
+
+      - name: Start bgutil PO-token provider server
+        run: |
+          docker run --name bgutil-provider -d --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
+          for i in $(seq 1 20); do
+            if curl -s -o /dev/null http://127.0.0.1:4416; then
+              echo "bgutil PO-token provider ready on http://127.0.0.1:4416"
+              break
+            fi
+            sleep 1
+          done
 
       - name: Write YouTube secrets to local files
         env:
@@ -91,6 +103,8 @@ jobs:
             fi
           fi
 
-      - name: Remove temporary secret files
+      - name: Cleanup temporary secrets and PO-token container
         if: always()
-        run: rm -f client_secrets.json token.json cookies.txt
+        run: |
+          rm -f client_secrets.json token.json cookies.txt
+          docker rm -f bgutil-provider || true

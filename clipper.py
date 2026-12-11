@@ -373,6 +373,8 @@ def fetch_video_metadata(video_url: str, video_id: str | None = None) -> dict[st
         "--force-ipv4",
         "--socket-timeout",
         "20",
+        "--sleep-requests",
+        "1",
         "--ignore-no-formats-error",
         "--dump-json",
         "--no-playlist",
@@ -604,6 +606,8 @@ def find_transcript_hype_window(
             "--force-ipv4",
             "--socket-timeout",
             "20",
+            "--sleep-requests",
+            "1",
             "--ignore-no-formats-error",
             "--skip-download",
             "--write-auto-subs",
@@ -720,18 +724,18 @@ def _download_section_pytubefix(
     from pytubefix import YouTube
 
     clip_len = max(1.0, end_sec - start_sec)
-    client_attempts: list[tuple[str, dict[str, Any]]] = [
-        ("WEB + po_token", {"client": "WEB", "use_po_token": True}),
-        ("MWEB + po_token", {"client": "MWEB", "use_po_token": True}),
-        ("ANDROID", {"client": "ANDROID"}),
-        ("default (VISION_OS)", {}),
+    client_attempts: list[tuple[str, str | None]] = [
+        ("WEB", "WEB"),
+        ("MWEB", "MWEB"),
+        ("ANDROID", "ANDROID"),
+        ("default (VISION_OS)", None),
     ]
 
     last_err = ""
-    for label, kwargs in client_attempts:
+    for label, client_name in client_attempts:
         try:
             print(f"Downloading section via pytubefix ({label})...")
-            yt = YouTube(video_url, **kwargs)
+            yt = YouTube(video_url, client_name) if client_name else YouTube(video_url)
             streams = yt.streams
 
             # Prefer adaptive <=1080p video + audio for best quality
@@ -850,6 +854,8 @@ def download_section(video_url: str, start_sec: float, end_sec: float, raw_outpu
         "--force-ipv4",
         "--socket-timeout",
         "20",
+        "--sleep-requests",
+        "1",
         "--no-playlist",
         "--download-sections",
         section_spec,
