@@ -1,0 +1,14 @@
+# Secrets and credentials (NEVER commit these to GitHub)
+client_secrets.json
+client_secret*.json
+token.json
+cookies.txt
+
+# Generated videos & temporary work dirs
+*.mp4
+_work_*/
+
+# Python / macOS artifacts
+__pycache__/
+*.pyc
+.DS_Store

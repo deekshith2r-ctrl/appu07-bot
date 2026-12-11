@@ -1,0 +1,9 @@
+yt-dlp[default]
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+feedparser
+faster-whisper
+opencv-python-headless
+pillow
+numpy
