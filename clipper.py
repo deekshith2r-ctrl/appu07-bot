@@ -12,8 +12,9 @@ Workflow:
    - Layer 2 (Viral Transcript/Hype Fallback): If a long-form video (duration >= 120s) has
      no heatmap yet, download auto-captions and score sliding 24-second windows for speech
      density, [Laughter]/[Applause] tags, and English/Hinglish hype keywords.
-5. Download only that 24-second section with yt-dlp --download-sections (with android,tv,web
-   player_client fallback if cookies block web formats on datacenter IPs).
+5. Download only that 24-second section with yt-dlp --download-sections (trying
+   mweb,web_safari,tv_embedded with cookies first, then default/android,tv,web,
+   and automatically falling back to pytubefix + ffmpeg if yt-dlp hits bot checks).
 6. Edit using the bundled /stream-clips pipeline (auto framing, Whisper captions,
    title card, -14 LUFS loudness mastering, and subtle background music).
 7. Verify the output MP4 exists, has duration 20-30s, and file size > 500KB.
@@ -705,8 +706,144 @@ def find_transcript_hype_window(
             shutil.rmtree(subs_dir, ignore_errors=True)
 
 
+def _parse_resolution(res: str | None) -> int:
+    if not res:
+        return 0
+    digits = "".join(ch for ch in res if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _download_section_pytubefix(
+    video_url: str, start_sec: float, end_sec: float, raw_output: Path
+) -> None:
+    """Fallback using pytubefix stream URLs + ffmpeg -ss/-t slicing."""
+    from pytubefix import YouTube
+
+    clip_len = max(1.0, end_sec - start_sec)
+    client_attempts: list[tuple[str, dict[str, Any]]] = [
+        ("WEB + po_token", {"client": "WEB", "use_po_token": True}),
+        ("MWEB + po_token", {"client": "MWEB", "use_po_token": True}),
+        ("ANDROID", {"client": "ANDROID"}),
+        ("default (VISION_OS)", {}),
+    ]
+
+    last_err = ""
+    for label, kwargs in client_attempts:
+        try:
+            print(f"Downloading section via pytubefix ({label})...")
+            yt = YouTube(video_url, **kwargs)
+            streams = yt.streams
+
+            # Prefer adaptive <=1080p video + audio for best quality
+            video_candidates = [
+                s
+                for s in streams.filter(adaptive=True, only_video=True)
+                if _parse_resolution(getattr(s, "resolution", None)) <= 1080
+            ]
+            video_candidates.sort(
+                key=lambda s: (
+                    _parse_resolution(getattr(s, "resolution", None)),
+                    1 if getattr(s, "subtype", "") == "mp4" else 0,
+                ),
+                reverse=True,
+            )
+            audio_candidates = sorted(
+                list(streams.filter(adaptive=True, only_audio=True)),
+                key=lambda s: int(getattr(s, "abr", "0kbps").replace("kbps", "") or 0)
+                if isinstance(getattr(s, "abr", None), str)
+                else 0,
+                reverse=True,
+            )
+
+            if video_candidates and audio_candidates:
+                v_url = video_candidates[0].url
+                a_url = audio_candidates[0].url
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-ss",
+                    f"{start_sec:.2f}",
+                    "-t",
+                    f"{clip_len:.2f}",
+                    "-i",
+                    v_url,
+                    "-ss",
+                    f"{start_sec:.2f}",
+                    "-t",
+                    f"{clip_len:.2f}",
+                    "-i",
+                    a_url,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(raw_output),
+                ]
+            else:
+                prog = (
+                    streams.filter(progressive=True, file_extension="mp4")
+                    .order_by("resolution")
+                    .desc()
+                    .first()
+                )
+                if not prog:
+                    raise RuntimeError("No usable video/audio streams returned by pytubefix.")
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-ss",
+                    f"{start_sec:.2f}",
+                    "-t",
+                    f"{clip_len:.2f}",
+                    "-i",
+                    prog.url,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(raw_output),
+                ]
+
+            if raw_output.exists():
+                raw_output.unlink()
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if res.returncode == 0 and raw_output.is_file() and raw_output.stat().st_size > 10_000:
+                return
+            last_err = (res.stderr or res.stdout or "ffmpeg produced no output").strip()
+        except Exception as exc:
+            last_err = str(exc)
+
+    raise RuntimeError(f"pytubefix fallback failed:\n{last_err}")
+
+
 def download_section(video_url: str, start_sec: float, end_sec: float, raw_output: Path) -> None:
-    """Download only the target section, with player_client=android,tv,web fallback."""
+    """Download only the target section via yt-dlp, falling back to pytubefix + ffmpeg."""
     section_spec = f"*{start_sec:.2f}-{end_sec:.2f}"
     base_cmd = [
         "yt-dlp",
@@ -727,20 +864,20 @@ def download_section(video_url: str, start_sec: float, end_sec: float, raw_outpu
 
     attempts: list[tuple[str, list[str]]] = []
     if COOKIES_FILE.is_file():
-        attempts.append(("cookies + default client", [*base_cmd, "--cookies", str(COOKIES_FILE), video_url]))
         attempts.append(
             (
-                "cookies + android,tv,web",
+                "cookies + mweb,web_safari,tv_embedded",
                 [
                     *base_cmd,
                     "--cookies",
                     str(COOKIES_FILE),
                     "--extractor-args",
-                    "youtube:player_client=android,tv,web",
+                    "youtube:player_client=mweb,web_safari,tv_embedded",
                     video_url,
                 ],
             )
         )
+        attempts.append(("cookies + default client", [*base_cmd, "--cookies", str(COOKIES_FILE), video_url]))
     attempts.append(
         (
             "android,tv,web (no cookies)",
@@ -758,7 +895,15 @@ def download_section(video_url: str, start_sec: float, end_sec: float, raw_outpu
             return
         last_err = (result.stderr or result.stdout or "").strip()
 
-    raise RuntimeError(f"yt-dlp failed to download section {section_spec}:\n{last_err}")
+    print(f"yt-dlp failed ({last_err[:240]}). Trying pytubefix fallback...")
+    try:
+        _download_section_pytubefix(video_url, start_sec, end_sec, raw_output)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Both yt-dlp and pytubefix failed to download section {section_spec}.\n"
+            f"yt-dlp error: {last_err}\n"
+            f"pytubefix error: {exc}"
+        ) from exc
 
 
 def edit_with_streamclips(raw_input: Path, final_output: Path, creator: str) -> None:

@@ -7,3 +7,4 @@ faster-whisper
 opencv-python-headless
 pillow
 numpy
+pytubefix
