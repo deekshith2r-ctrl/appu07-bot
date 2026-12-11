@@ -5,8 +5,9 @@ Workflow:
 2. Immediately skip Shorts (/shorts/ in URL or #short in title) and store them under
    skipped_shorts in processed.json so they are never checked again.
 3. Keep only the top 10 newest non-Short videos per channel that are not in processed.json.
-4. Inspect YouTube's watch-page heatmap ("Most replayed") via yt-dlp ('web' player client)
-   with cookies.txt; require long-form duration >= 120s and heatmap peak >= 0.55
+4. Inspect YouTube's watch-page heatmap ("Most replayed") via yt-dlp --dump-json
+   with cookies.txt (falling back to direct watch-page HTML ytInitialData heatMarkers);
+   require long-form duration >= 120s and heatmap peak >= 0.55
    (skip without recording in processed otherwise) to pick the peak 24-second window.
 5. Download only that 24-second section with yt-dlp --download-sections.
 6. Edit using the bundled /stream-clips pipeline (auto framing, Whisper captions,
@@ -19,10 +20,13 @@ Workflow:
 from __future__ import annotations
 
 import calendar
+import gzip
 import json
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -164,8 +168,158 @@ def fetch_unprocessed_videos(state: dict[str, list[str]]) -> list[dict[str, Any]
     return candidates
 
 
-def fetch_video_metadata(video_url: str) -> dict[str, Any]:
-    """Run yt-dlp --dump-json with cookies.txt and return parsed metadata."""
+def _load_youtube_cookie_header() -> str:
+    """Build a Cookie header for youtube.com from Netscape-format cookies.txt."""
+    if not COOKIES_FILE.is_file():
+        return ""
+    pairs: list[str] = []
+    for raw_line in COOKIES_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain = parts[0].lstrip(".").lower()
+        if domain.endswith("youtube.com") or domain.endswith("google.com"):
+            name, value = parts[5].strip(), parts[6].strip()
+            if name:
+                pairs.append(f"{name}={value}")
+    return "; ".join(pairs)
+
+
+def _extract_yt_initial_data(html: str) -> dict[str, Any] | None:
+    """Locate and JSON-decode ytInitialData from YouTube watch-page HTML."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'(?:var\s+ytInitialData|window\["ytInitialData"\])\s*=\s*', html):
+        brace_idx = html.find("{", match.end())
+        if brace_idx == -1:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(html, brace_idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _parse_heat_markers_from_data(data: Any) -> list[dict[str, float]]:
+    """Recursively extract heatMarkers from ytInitialData into yt-dlp heatmap format."""
+    heatmap: list[dict[str, float]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("heatMarkers"), list):
+                for item in node["heatMarkers"]:
+                    if not isinstance(item, dict):
+                        continue
+                    renderer = item.get("heatMarkerRenderer", item)
+                    if not isinstance(renderer, dict):
+                        continue
+                    start_ms = renderer.get("timeRangeStartMillis")
+                    dur_ms = renderer.get("markerDurationMillis")
+                    score = renderer.get("intensityScoreNormalized")
+                    if start_ms is None or dur_ms is None or score is None:
+                        continue
+                    start_sec = float(start_ms) / 1000.0
+                    end_sec = start_sec + float(dur_ms) / 1000.0
+                    heatmap.append(
+                        {
+                            "start_time": start_sec,
+                            "end_time": end_sec,
+                            "value": float(score),
+                        }
+                    )
+            if isinstance(node.get("macroMarkersListEntity"), dict):
+                markers = (
+                    node["macroMarkersListEntity"]
+                    .get("markersList", {})
+                    .get("markers", [])
+                )
+                if isinstance(markers, list):
+                    for marker in markers:
+                        if not isinstance(marker, dict):
+                            continue
+                        start_ms = marker.get("startMillis")
+                        dur_ms = marker.get("durationMillis")
+                        score = marker.get("intensityScoreNormalized")
+                        if start_ms is None or dur_ms is None or score is None:
+                            continue
+                        start_sec = float(start_ms) / 1000.0
+                        end_sec = start_sec + float(dur_ms) / 1000.0
+                        heatmap.append(
+                            {
+                                "start_time": start_sec,
+                                "end_time": end_sec,
+                                "value": float(score),
+                            }
+                        )
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    walk(item)
+
+    walk(data)
+    heatmap.sort(key=lambda seg: seg["start_time"])
+    return heatmap
+
+
+def fetch_watch_page_heatmap(video_id: str) -> list[dict[str, float]]:
+    """Directly fetch the YouTube watch page HTML and parse ytInitialData heatMarkers."""
+    url = f"https://www.youtube.com/watch?v={video_id}&hl=en"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip",
+    }
+    cookie_header = _load_youtube_cookie_header()
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    else:
+        headers["Cookie"] = "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg"
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw_bytes = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw_bytes = gzip.decompress(raw_bytes)
+    html = raw_bytes.decode("utf-8", errors="ignore")
+
+    initial_data = _extract_yt_initial_data(html)
+    if initial_data is not None:
+        markers = _parse_heat_markers_from_data(initial_data)
+        if markers:
+            return markers
+
+    # Fallback: parse heatMarkers array directly if ytInitialData wrapper changed
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'"heatMarkers"\s*:\s*\[', html):
+        arr_idx = html.find("[", match.start())
+        if arr_idx == -1:
+            continue
+        try:
+            arr, _ = decoder.raw_decode(html, arr_idx)
+            markers = _parse_heat_markers_from_data({"heatMarkers": arr})
+            if markers:
+                return markers
+        except json.JSONDecodeError:
+            continue
+    return []
+
+
+def fetch_video_metadata(video_url: str, video_id: str | None = None) -> dict[str, Any]:
+    """Run yt-dlp --dump-json with cookies.txt, falling back to HTML heatMarkers if empty."""
     if not COOKIES_FILE.is_file():
         raise FileNotFoundError(f"Missing {COOKIES_FILE.name} in {BASE_DIR}")
 
@@ -174,8 +328,6 @@ def fetch_video_metadata(video_url: str) -> dict[str, Any]:
         "--force-ipv4",
         "--socket-timeout",
         "20",
-        "--extractor-args",
-        "youtube:player_client=web",
         "--cookies",
         str(COOKIES_FILE),
         "--dump-json",
@@ -188,7 +340,22 @@ def fetch_video_metadata(video_url: str) -> dict[str, Any]:
         raise RuntimeError(
             f"yt-dlp --dump-json failed (exit {result.returncode}):\n{result.stderr.strip()}"
         )
-    return json.loads(result.stdout)
+    metadata = json.loads(result.stdout)
+
+    duration = float(metadata.get("duration") or 0.0)
+    resolved_id = video_id or str(metadata.get("id") or "")
+    if duration >= MIN_SOURCE_DURATION_SEC and not metadata.get("heatmap") and resolved_id:
+        try:
+            html_heatmap = fetch_watch_page_heatmap(resolved_id)
+            if html_heatmap:
+                print(
+                    f"  Extracted {len(html_heatmap)} heatmap markers via watch-page HTML fallback."
+                )
+                metadata["heatmap"] = html_heatmap
+        except Exception as exc:
+            print(f"  Note: watch-page HTML heatmap fallback failed ({exc}).")
+
+    return metadata
 
 
 def find_peak_window(metadata: dict[str, Any]) -> tuple[float, float, float] | None:
@@ -543,7 +710,7 @@ def main() -> int:
         print(f"  URL:     {target['url']}")
 
         try:
-            metadata = fetch_video_metadata(target["url"])
+            metadata = fetch_video_metadata(target["url"], video_id=video_id)
         except Exception as exc:
             print(f"  Skipping: could not fetch metadata ({exc}).")
             continue
